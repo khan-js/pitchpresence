@@ -88,6 +88,15 @@ HEADERS = {
 }
 HTML_HEADERS = {**HEADERS, "Accept": "text/html,application/xhtml+xml"}
 
+# ESPN's public scoreboard feed, used automatically when FotMob is unavailable.
+ESPN_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+ESPN_HEADERS = {"User-Agent": HEADERS["User-Agent"], "Accept": "application/json"}
+ESPN_SLUGS = {            # FotMob league ID -> ESPN league slug
+    47: "eng.1", 87: "esp.1", 55: "ita.1", 54: "ger.1",
+    53: "fra.1", 130: "usa.1", 230: "mex.1", 42: "uefa.champions",
+}
+FOTMOB_RETRY_SECONDS = 300   # after a FotMob failure, go straight to ESPN for a while
+
 ALL_EVENT_TYPES = ["goal", "yellow", "red", "sub"]
 
 LEAGUE_NAMES = {
@@ -106,6 +115,8 @@ DEFAULT_CONFIG = {
     "event_alerts": True,               # switch status on goals/cards
     "event_types": ["goal", "yellow", "red"],   # add "sub" for substitutions
     "event_highlight_seconds": 60,      # how long an event stays on your status
+    "data_source": "auto",              # "auto" (FotMob, then ESPN), "fotmob" or "espn"
+    "espn_league": "",                  # optional ESPN slug override, e.g. "eng.2"
 }
 
 
@@ -298,26 +309,200 @@ def fetch_leagues_html():
     return leagues
 
 
-def fetch_leagues(include_tomorrow=False):
+_fotmob_retry_at = [0.0]
+
+
+def fetch_leagues(include_tomorrow=False, league_id=None, espn_slug="", source="auto"):
     """Today's matches (UTC). Also yesterday shortly after UTC midnight so
     matches that straddle midnight are still found, and optionally tomorrow
-    (needed to pin a match that hasn't kicked off yet)."""
+    (needed to pin a match that hasn't kicked off yet).
+
+    source: "auto" tries FotMob and falls back to ESPN, "fotmob" or "espn"
+    forces one of them."""
     now = dt.datetime.now(dt.timezone.utc)
     dates = [now.strftime("%Y%m%d")]
     if now.hour < 5:
         dates.append((now - dt.timedelta(days=1)).strftime("%Y%m%d"))
     if include_tomorrow:
         dates.append((now + dt.timedelta(days=1)).strftime("%Y%m%d"))
-    leagues = []
+
+    source = (source or "auto").strip().lower()
+    fotmob_err = None
+    if source != "espn":
+        if source == "fotmob" or time.time() >= _fotmob_retry_at[0]:
+            try:
+                leagues = []
+                for d in dates:
+                    leagues.extend(fetch_leagues_api(d))
+                _fotmob_retry_at[0] = 0.0
+                return leagues
+            except Exception as api_err:
+                try:
+                    leagues = fetch_leagues_html()
+                    _fotmob_retry_at[0] = 0.0
+                    return leagues
+                except Exception as html_err:
+                    fotmob_err = f"API failed [{api_err}]; HTML fallback failed [{html_err}]"
+            _fotmob_retry_at[0] = time.time() + FOTMOB_RETRY_SECONDS
+            if source == "fotmob":
+                raise RuntimeError(fotmob_err)
+        else:
+            fotmob_err = "FotMob failed recently, retrying later"
+
     try:
-        for d in dates:
-            leagues.extend(fetch_leagues_api(d))
-        return leagues
-    except Exception as api_err:
+        leagues = fetch_leagues_espn(dates, league_id, espn_slug)
+    except Exception as espn_err:
+        raise RuntimeError(f"{fotmob_err or 'FotMob skipped'}; ESPN failed [{espn_err}]")
+    if fotmob_err:
+        log_once("espn", f"FotMob unavailable ({fotmob_err}); using ESPN data")
+    return leagues
+
+
+# ---- ESPN fallback ---------------------------------------------------------
+
+def _espn_scoreboard(slug, dates_param):
+    r = requests.get(f"{ESPN_BASE}/{slug}/scoreboard", params={"dates": dates_param},
+                     headers=ESPN_HEADERS, timeout=10)
+    if r.status_code != 200:
+        raise RuntimeError(f"{slug}: HTTP {r.status_code}")
+    try:
+        return r.json()
+    except ValueError:
+        raise RuntimeError(f"{slug}: not JSON")
+
+
+def espn_event_to_match(ev):
+    """ESPN scoreboard event -> the FotMob-style match dict the app uses."""
+    comp = (ev.get("competitions") or [{}])[0]
+    comps = comp.get("competitors") or []
+    home = next((c for c in comps if c.get("homeAway") == "home"), comps[0] if comps else None)
+    away = next((c for c in comps if c.get("homeAway") == "away"),
+                comps[1] if len(comps) > 1 else None)
+    if not home or not away:
+        return None
+
+    def tname(c):
+        t = c.get("team") or {}
+        return t.get("displayName") or t.get("name") or t.get("shortDisplayName") or "Team"
+
+    st = comp.get("status") or ev.get("status") or {}
+    stype = st.get("type") or {}
+    state = stype.get("state")                     # pre / in / post
+    sname = stype.get("name") or ""
+    started = state in ("in", "post")
+    finished = state == "post" or bool(stype.get("completed"))
+    cancelled = sname in ("STATUS_POSTPONED", "STATUS_CANCELED", "STATUS_CANCELLED",
+                          "STATUS_ABANDONED")
+    if sname == "STATUS_HALFTIME":
+        live_short = "HT"
+    else:
+        live_short = st.get("displayClock") or stype.get("shortDetail") or "LIVE"
+
+    hs, as_ = home.get("score"), away.get("score")
+    status = {
+        "started": started,
+        "finished": finished,
+        "cancelled": cancelled,
+        "utcTime": ev.get("date") or comp.get("date"),
+        "liveTime": {"short": live_short},
+    }
+    if started and hs is not None and as_ is not None:
+        status["scoreStr"] = f"{hs} - {as_}"
+
+    link = None
+    for l in ev.get("links") or []:
+        if l.get("href"):
+            link = l["href"]
+            if "summary" in (l.get("rel") or []):
+                break
+
+    eid = ev.get("id")
+    return {
+        "id": int(eid) if str(eid).isdigit() else eid,
+        "home": {"name": tname(home), "score": hs},
+        "away": {"name": tname(away), "score": as_},
+        "status": status,
+        "_source": "espn",
+        "_url": link,
+        "_details": comp.get("details") or [],
+        "_home_team_id": str(_dig(home, "team", "id") or ""),
+    }
+
+
+def fetch_leagues_espn(dates, league_id, slug_override=""):
+    dates = sorted(dates)
+    dparam = dates[0] if dates[0] == dates[-1] else f"{dates[0]}-{dates[-1]}"
+    slug = (slug_override or "").strip() or ESPN_SLUGS.get(league_id)
+    reverse = {v: k for k, v in ESPN_SLUGS.items()}
+
+    payloads, errors = [], []
+    for sl in ([slug] if slug else ["all"]):
         try:
-            return fetch_leagues_html()
-        except Exception as html_err:
-            raise RuntimeError(f"API failed [{api_err}]; HTML fallback failed [{html_err}]")
+            payloads.append((sl, _espn_scoreboard(sl, dparam)))
+        except Exception as e:
+            errors.append(str(e))
+    if not payloads and not slug:            # 'all' unavailable: use the main leagues
+        for sl in ESPN_SLUGS.values():
+            try:
+                payloads.append((sl, _espn_scoreboard(sl, dparam)))
+            except Exception as e:
+                errors.append(str(e))
+    if not payloads:
+        raise RuntimeError("; ".join(errors))
+
+    by_league = {}
+    for sl, data in payloads:
+        metas = data.get("leagues") or [{}]
+        meta = (metas[0] if sl != "all" else {}) or {}
+        fid = reverse.get(sl) or league_id
+        logo = next((lg.get("href") for lg in meta.get("logos") or [] if lg.get("href")), None)
+        for ev in data.get("events") or []:
+            m = espn_event_to_match(ev)
+            if not m:
+                continue
+            lname = (_dig(ev, "league", "name") or meta.get("name")
+                     or ("Soccer" if sl == "all" else sl))
+            entry = by_league.setdefault(lname, {
+                "id": fid, "primaryId": fid, "name": lname, "matches": [], "_logo": logo})
+            entry["matches"].append(m)
+    return list(by_league.values())
+
+
+def normalize_espn_events(m, home, away):
+    """Goals/cards/subs from an ESPN match's `details` list."""
+    out = []
+    for d in m.get("_details") or []:
+        if not isinstance(d, dict):
+            continue
+        ttxt = str(_dig(d, "type", "text") or "").lower()
+        team_id = str(_dig(d, "team", "id") or "")
+        team = home if team_id and team_id == m.get("_home_team_id") else away
+        athletes = [a for a in (d.get("athletesInvolved") or []) if isinstance(a, dict)]
+        names = [a.get("displayName") or a.get("shortName") or "" for a in athletes]
+        player = names[0] if names and names[0] else "Unknown"
+        minute = str(_dig(d, "clock", "displayValue") or "")
+
+        kind, extra = None, {}
+        if (d.get("scoringPlay") or ttxt.startswith("goal") or "own goal" in ttxt
+                or "penalty - scored" in ttxt):
+            kind = "goal"
+            extra["own_goal"] = bool(d.get("ownGoal")) or "own goal" in ttxt
+            extra["penalty"] = bool(d.get("penaltyKick")) or "penalty" in ttxt
+            extra["assist"] = ""
+        elif d.get("redCard") or "red card" in ttxt:
+            kind = "red"
+            extra["second_yellow"] = "yellow" in ttxt
+        elif d.get("yellowCard") or "yellow card" in ttxt:
+            kind = "yellow"
+        elif "substitution" in ttxt:
+            kind = "sub"
+            extra["names"] = [n for n in names if n]
+        if not kind:
+            continue
+        key = f"espn|{ttxt}|{minute}|{player}|{team_id}"
+        out.append({"key": key, "kind": kind, "team": team, "player": player,
+                    "minute": minute, **extra})
+    return out
 
 
 def fetch_match_events(match_id):
@@ -531,6 +716,8 @@ def _live_time(m):
 
 
 def _match_url(m):
+    if m.get("_url"):
+        return m["_url"]
     page = m.get("pageUrl")
     if not page:
         mid = m.get("id")
@@ -588,11 +775,12 @@ def build_view(m, league, cfg, highlight=None):
     return {
         "details": details[:128],
         "state": state[:128],
-        "large_image": LOGO_URL.format(id=lid) if lid else None,
+        "large_image": LOGO_URL.format(id=lid) if lid else league.get("_logo"),
         "large_text": league_name[:128],
         "match_url": match_url,
         "watch_url": watch,
         "phase": phase,
+        "source": m.get("_source", "fotmob"),
         "tray_text": tray_text,
     }
 
@@ -683,7 +871,8 @@ class RpcWorker(threading.Thread):
             "state": view["state"],
             "large_text": view["large_text"],
             "buttons": [
-                {"label": "View on FotMob", "url": view["match_url"][:512]},
+                {"label": "View on ESPN" if view.get("source") == "espn" else "View on FotMob",
+                 "url": view["match_url"][:512]},
                 {"label": "Where to Watch", "url": view["watch_url"][:512]},
             ],
         }
@@ -741,7 +930,10 @@ class RpcWorker(threading.Thread):
         home = (m.get("home") or {}).get("name", "Home")
         away = (m.get("away") or {}).get("name", "Away")
         try:
-            events = normalize_events(fetch_match_events(mid), home, away)
+            if m.get("_source") == "espn":
+                events = normalize_espn_events(m, home, away)
+            else:
+                events = normalize_events(fetch_match_events(mid), home, away)
         except Exception as e:
             log_once("events", f"Event fetch failed: {e}")
             return
@@ -800,7 +992,12 @@ class RpcWorker(threading.Thread):
             match_id = None
 
         try:
-            leagues = fetch_leagues(include_tomorrow=match_id is not None)
+            leagues = fetch_leagues(
+                include_tomorrow=match_id is not None,
+                league_id=league_id,
+                espn_slug=self.cfg.get("espn_league"),
+                source=self.cfg.get("data_source"),
+            )
         except Exception as e:
             log_once("fetch", f"Fetch failed: {e}")
             self.state.set_status("Can't reach FotMob - see fotmob_rpc.log")
@@ -829,6 +1026,8 @@ class RpcWorker(threading.Thread):
         view = build_view(match, league, self.cfg, highlight)
 
         label = view["tray_text"]
+        if match.get("_source") == "espn":
+            label += "  (via ESPN)"
         if note:
             label = f"{label}  ({note})"
         if not enabled:
@@ -1142,7 +1341,10 @@ class SettingsUI(threading.Thread):
 
             def work():
                 try:
-                    self.picker_q.put(("ok", fetch_leagues(include_tomorrow=True)))
+                    self.picker_q.put(("ok", fetch_leagues(
+                        include_tomorrow=True,
+                        espn_slug=self.cfg.get("espn_league"),
+                        source=self.cfg.get("data_source"))))
                 except Exception as e:
                     self.picker_q.put(("err", str(e)))
             threading.Thread(target=work, daemon=True).start()

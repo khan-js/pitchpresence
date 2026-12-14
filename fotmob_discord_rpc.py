@@ -27,6 +27,7 @@ ESPN's feed is unofficial and can change without notice.
 """
 
 import datetime as dt
+import io
 import json
 import math
 import os
@@ -41,7 +42,7 @@ import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageTk
 import pystray
 from pystray import Menu, MenuItem
 from pypresence import Presence
@@ -239,7 +240,19 @@ def parse_match(event, slug):
         c = sides[key]
         team = c.get("team") or {}
         return {"id": str(team.get("id")), "name": team.get("displayName") or key,
-                "score": c.get("score")}
+                "score": c.get("score"),
+                "logo": team.get("logo") or ((team.get("logos") or [{}])[0] or {}).get("href")}
+
+    detail = f"{name} {kind.get('shortDetail') or ''}".lower()
+    if state == "post":
+        if "pen" in detail:
+            label = "FT (pens)"
+        elif "aet" in detail or "extra" in detail:
+            label = "AET"
+        else:
+            label = "FT"
+    else:
+        label = ""
 
     if name == "STATUS_HALFTIME":
         clock = "HT"
@@ -253,6 +266,7 @@ def parse_match(event, slug):
         "status": {
             "started": state in ("in", "post"),
             "finished": state == "post",
+            "label": label,
             "cancelled": any(x in name for x in ("CANCEL", "POSTPONED", "ABANDON")),
             "utcTime": event.get("date"),
             "liveTime": {"short": clock},
@@ -516,7 +530,7 @@ def build_view(m, league, cfg, highlight=None):
     if phase == "live":
         score_line = f"{home} {_score(m)} {away} ({_live_time(m)})"
     elif phase == "finished":
-        score_line = f"{home} {_score(m)} {away} (FT)"
+        score_line = f"{home} {_score(m)} {away} ({m['status'].get('label') or 'FT'})"
     else:
         score_line = f"{home} vs {away} ({_kickoff_local(m)})"
 
@@ -834,6 +848,48 @@ def make_icon(size=64):
 # Settings + match picker windows (one dedicated Tk thread)
 # --------------------------------------------------------------------------
 
+LOGO_CACHE = {}
+_logo_lock = threading.Lock()
+
+
+def fetch_logo_image(url):
+    """Download a logo (any thread). Cached. Returns a PIL image or None."""
+    if not url:
+        return None
+    with _logo_lock:
+        if url in LOGO_CACHE:
+            return LOGO_CACHE[url]
+    img = None
+    try:
+        r = requests.get(url, timeout=10)
+        r.raise_for_status()
+        img = Image.open(io.BytesIO(r.content)).convert("RGBA")
+        img.thumbnail((36, 36))
+    except Exception:
+        img = None
+    with _logo_lock:
+        LOGO_CACHE[url] = img
+    return img
+
+
+def _scroll_box(parent):
+    canvas = tk.Canvas(parent, highlightthickness=0, background="#f4f4f4")
+    sb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+    inner = tk.Frame(canvas, background="#f4f4f4")
+    inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+    canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_id, width=e.width))
+    canvas.configure(yscrollcommand=sb.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    sb.pack(side="right", fill="y")
+
+    def wheel(e):
+        canvas.yview_scroll(int(-e.delta / 120), "units")
+    canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", wheel))
+    canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+    return canvas, inner
+
+
 class SettingsUI(threading.Thread):
     def __init__(self, state):
         super().__init__(daemon=True, name="tk-ui")
@@ -996,7 +1052,7 @@ class SettingsUI(threading.Thread):
         win.lift()
         win.focus_force()
 
-    # -- match picker ------------------------------------------------------
+    # -- match picker: all leagues, then one league's matches ---------------
     def _show_picker(self):
         if self.picker is not None and self.picker.winfo_exists():
             self.picker.deiconify()
@@ -1013,118 +1069,190 @@ class SettingsUI(threading.Thread):
         win = tk.Toplevel(self.root)
         self.picker = win
         win.title("Pick a match")
-        win.geometry("760x470")
+        win.geometry("860x580")
         win.attributes("-topmost", True)
 
-        data = {"leagues": []}
+        data = {"leagues": [], "open": None, "sel": self.cfg.get("match_id")}
+        photos = {}          # url -> PhotoImage (must be made on the Tk thread)
+        row_widgets = {}     # match id -> row frame
+        dirty = [False]
+        info = tk.StringVar(value="Loading leagues...")
+        title_var = tk.StringVar(value="Leagues")
         search = tk.StringVar()
-        limit = tk.BooleanVar(value=False)
-        info = tk.StringVar(value="Loading matches...")
+
+        # bottom bar first, so it keeps its space when the window is resized
+        btns = ttk.Frame(win, padding=(10, 4, 10, 10))
+        btns.pack(fill="x", side="bottom")
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Track selected match",
+                   command=lambda: use_selected()).pack(side="right")
+        ttk.Button(btns, text="Use automatic match",
+                   command=lambda: use_auto()).pack(side="left")
 
         top = ttk.Frame(win, padding=(10, 10, 10, 4))
         top.pack(fill="x")
-        ttk.Label(top, text="Search:").pack(side="left")
-        ttk.Entry(top, textvariable=search, width=26).pack(side="left", padx=6)
-        ttk.Checkbutton(top, text="Only my league/team filter", variable=limit,
-                        command=lambda: refill()).pack(side="left", padx=6)
+        back_btn = ttk.Button(top, text="< Leagues", command=lambda: show_leagues())
+        back_btn.pack(side="left")
+        ttk.Label(top, textvariable=title_var, font=("Segoe UI", 12, "bold")).pack(side="left", padx=10)
         ttk.Button(top, text="Reload", command=lambda: load()).pack(side="right")
+        ttk.Entry(top, textvariable=search, width=24).pack(side="right", padx=6)
+        ttk.Label(top, text="Search:").pack(side="right")
         ttk.Label(win, textvariable=info, foreground="#555").pack(anchor="w", padx=10)
 
-        mid_frame = ttk.Frame(win, padding=(10, 4))
-        mid_frame.pack(fill="both", expand=True)
-        cols = ("time", "match", "league", "status")
-        tree = ttk.Treeview(mid_frame, columns=cols, show="headings", selectmode="browse")
-        for col, text, width in (("time", "Kick-off", 90), ("match", "Match", 260),
-                                 ("league", "Competition", 200), ("status", "Status", 140)):
-            tree.heading(col, text=text)
-            tree.column(col, width=width, anchor="w")
-        sb = ttk.Scrollbar(mid_frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=sb.set)
-        tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        body = ttk.Frame(win, padding=(10, 4))
+        body.pack(fill="both", expand=True)
+        leagues_view = ttk.Frame(body)
+        lg_canvas, lg_inner = _scroll_box(leagues_view)
+        matches_view = ttk.Frame(body)
+        mt_canvas, mt_inner = _scroll_box(matches_view)
 
-        def refill(*_):
-            tree.delete(*tree.get_children())
+        def find_league(slug):
+            for lg in data["leagues"]:
+                if lg["id"] == slug:
+                    return lg
+            return {"id": slug, "name": LEAGUE_NAMES.get(slug, slug),
+                    "logo": None, "matches": []}
+
+        def all_slugs():
+            slugs = list(LEAGUE_NAMES)
+            for lg in data["leagues"]:
+                if lg["id"] not in slugs:
+                    slugs.append(lg["id"])
+            return slugs
+
+        def logo_or_gap(parent, url, bg):
+            img = photos.get(url) if url else None
+            if img is not None:
+                return tk.Label(parent, image=img, background=bg, borderwidth=0)
+            return tk.Label(parent, text="", width=4, background=bg)
+
+        # -- page 1: all leagues --
+        def fill_grid():
+            for w in lg_inner.winfo_children():
+                w.destroy()
             needle = search.get().strip().lower()
-            lid, tf = None, ""
-            if limit.get():
-                try:
-                    lid = parse_league_id(self.cfg.get("league_id"))
-                except ValueError:
-                    lid = None
-                tf = (self.cfg.get("team_filter") or "").strip().lower()
-            rows, seen = [], set()
-            order = {"live": 0, "upcoming": 1, "finished": 2}
-            for league in data["leagues"]:
-                if lid is not None and lid not in _league_ids(league):
+            shown = 0
+            total = 0
+            for slug in all_slugs():
+                lg = find_league(slug)
+                total += len(lg["matches"])
+                if needle and needle not in (lg["name"] or "").lower() and needle not in slug:
                     continue
-                lname = league.get("name") or "Football"
-                for m in league.get("matches", []) or []:
-                    status = m.get("status") or {}
-                    mid = m.get("id")
-                    if status.get("cancelled") or mid is None or mid in seen:
-                        continue
-                    home = (m.get("home") or {}).get("name", "")
-                    away = (m.get("away") or {}).get("name", "")
-                    if tf and tf not in home.lower() and tf not in away.lower():
-                        continue
-                    if needle and needle not in f"{home} {away} {lname}".lower():
-                        continue
-                    phase = match_phase(m)
-                    if phase == "live":
-                        st = f"LIVE {_score(m)} {_live_time(m)}"
-                    elif phase == "finished":
-                        st = f"FT {_score(m)}"
-                    else:
-                        st = "Upcoming"
-                    seen.add(mid)
-                    rows.append((order[phase], str(status.get("utcTime") or ""), mid,
-                                 _kickoff_local(m), f"{home} vs {away}", lname, st))
-            rows.sort(key=lambda x: (x[0], x[1]))
-            current = self.cfg.get("match_id")
-            for _, _, mid, tlabel, name, lname, st in rows:
-                tree.insert("", "end", iid=str(mid), values=(tlabel, name, lname, st))
-                if current is not None and str(current) == str(mid):
-                    tree.selection_set(str(mid))
-                    tree.see(str(mid))
-            cur = "automatic" if current is None else f"match {current}"
-            info.set(f"{len(rows)} matches (today + tomorrow). Currently tracking: {cur}")
+                n = len(lg["matches"])
+                card = tk.Frame(lg_inner, relief="ridge", bd=1, background="#ffffff",
+                                cursor="hand2", padx=14, pady=12)
+                card.grid(row=shown // 3, column=shown % 3, padx=8, pady=8, sticky="nsew")
+                logo_or_gap(card, lg["logo"], "#ffffff").pack()
+                tk.Label(card, text=lg["name"], font=("Segoe UI", 10, "bold"),
+                         background="#ffffff").pack(pady=(6, 0))
+                count = (f"{n} match{'es' if n != 1 else ''} today/tomorrow"
+                         if n else "No matches today/tomorrow")
+                tk.Label(card, text=count, foreground="#555", background="#ffffff").pack()
+                for w in [card] + card.winfo_children():
+                    w.bind("<Button-1>", lambda e, s_=slug: show_matches(s_))
+                shown += 1
+            if not shown:
+                ttk.Label(lg_inner, text="No leagues match that search.").grid(
+                    row=0, column=0, padx=10, pady=10)
+            info.set(f"{total} matches today and tomorrow. Click a league to see its matches.")
 
-        def load():
-            info.set("Loading matches...")
-
-            def work():
-                try:
-                    try:
-                        lid = parse_league_id(self.cfg.get("league_id"))
-                    except ValueError:
-                        lid = None
-                    self.picker_q.put(("ok", fetch_leagues(
-                        slugs_for(lid, everything=True), include_tomorrow=True)))
-                except Exception as e:
-                    self.picker_q.put(("err", str(e)))
-            threading.Thread(target=work, daemon=True).start()
-
-        def poll():
-            if not win.winfo_exists():
-                return
+        # -- page 2: matches of one league --
+        def paint(widget, color):
             try:
-                while True:
-                    kind, payload = self.picker_q.get_nowait()
-                    if kind == "ok":
-                        data["leagues"] = payload
-                        refill()
-                    else:
-                        info.set(f"Could not load matches: {payload}")
-            except queue.Empty:
+                widget.configure(background=color)
+            except tk.TclError:
                 pass
-            win.after(200, poll)
+            for child in widget.winfo_children():
+                paint(child, color)
 
-        def use_selected(*_):
-            sel = tree.selection()
-            if not sel:
+        def paint_selection():
+            for mid, row in row_widgets.items():
+                chosen = str(mid) == str(data["sel"])
+                paint(row, "#dbeafe" if chosen else "#ffffff")
+
+        def select(mid):
+            data["sel"] = mid
+            paint_selection()
+
+        def add_row(m):
+            mid = m["id"]
+            phase = match_phase(m)
+            if phase == "live":
+                centre = f"{_score(m)}\n{_live_time(m)}"
+            elif phase == "finished":
+                centre = f"{_score(m)}\n{m['status'].get('label') or 'FT'}"
+            else:
+                centre = _kickoff_local(m)
+            row = tk.Frame(mt_inner, background="#ffffff", cursor="hand2", padx=8, pady=6)
+            row.pack(fill="x", pady=1)
+            row.columnconfigure(1, weight=1)
+            row.columnconfigure(3, weight=1)
+            logo_or_gap(row, m["home"].get("logo"), "#ffffff").grid(row=0, column=0, padx=4)
+            tk.Label(row, text=m["home"]["name"], background="#ffffff", anchor="e").grid(
+                row=0, column=1, sticky="e")
+            tk.Label(row, text=centre, background="#ffffff", width=12,
+                     font=("Segoe UI", 10, "bold")).grid(row=0, column=2, padx=10)
+            tk.Label(row, text=m["away"]["name"], background="#ffffff", anchor="w").grid(
+                row=0, column=3, sticky="w")
+            logo_or_gap(row, m["away"].get("logo"), "#ffffff").grid(row=0, column=4, padx=4)
+            for w in [row] + list(row.winfo_children()):
+                w.bind("<Button-1>", lambda e, mid=mid: select(mid))
+                w.bind("<Double-1>", lambda e, mid=mid: use_selected(mid))
+            row_widgets[mid] = row
+
+        def render_matches():
+            for w in mt_inner.winfo_children():
+                w.destroy()
+            row_widgets.clear()
+            lg = find_league(data["open"])
+            needle = search.get().strip().lower()
+            order = {"live": 0, "upcoming": 1, "finished": 2}
+            rows = []
+            for m in lg["matches"]:
+                text = f"{m['home']['name']} {m['away']['name']}".lower()
+                if needle and needle not in text:
+                    continue
+                rows.append((order[match_phase(m)], str(m["status"].get("utcTime") or ""), m))
+            rows.sort(key=lambda r: (r[0], r[1]))
+            if not rows:
+                ttk.Label(mt_inner, text="No matches for this league today or tomorrow.").pack(
+                    pady=20, padx=10)
+            for _, _, m in rows:
+                add_row(m)
+            paint_selection()
+            cur = "automatic" if data["sel"] is None else f"match {data['sel']}"
+            info.set(f"{len(rows)} match(es) in {lg['name']}. Tracking: {cur}. "
+                     "Double-click a match to track it.")
+
+        def refresh_view():
+            if data["open"] is None:
+                fill_grid()
+            else:
+                render_matches()
+
+        def show_leagues():
+            data["open"] = None
+            title_var.set("Leagues")
+            back_btn.state(["disabled"])
+            matches_view.pack_forget()
+            leagues_view.pack(fill="both", expand=True)
+            fill_grid()
+
+        def show_matches(slug):
+            data["open"] = slug
+            title_var.set(find_league(slug)["name"])
+            back_btn.state(["!disabled"])
+            leagues_view.pack_forget()
+            matches_view.pack(fill="both", expand=True)
+            render_matches()
+
+        # -- choosing --
+        def use_selected(mid=None):
+            if mid is not None:
+                data["sel"] = mid
+            if data["sel"] is None:
                 return
-            self.cfg.update(match_id=int(sel[0]))
+            self.cfg.update(match_id=int(data["sel"]))
             self.state.refresh_event.set()
             self._sync_match_var()
             win.destroy()
@@ -1135,15 +1263,59 @@ class SettingsUI(threading.Thread):
             self._sync_match_var()
             win.destroy()
 
-        search.trace_add("write", refill)
-        tree.bind("<Double-1>", use_selected)
+        # -- loading (background threads only put items on the queue) --
+        def load():
+            info.set("Loading matches...")
 
-        btns = ttk.Frame(win, padding=(10, 4, 10, 10))
-        btns.pack(fill="x")
-        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="Track selected match", command=use_selected).pack(side="right")
-        ttk.Button(btns, text="Use automatic match", command=use_auto).pack(side="left")
+            def work():
+                try:
+                    self.picker_q.put(("ok", fetch_leagues(
+                        slugs_for(None, everything=True), include_tomorrow=True)))
+                except Exception as e:
+                    self.picker_q.put(("err", str(e)))
+            threading.Thread(target=work, daemon=True).start()
 
+        def start_logos():
+            urls = set()
+            for lg in data["leagues"]:
+                if lg.get("logo"):
+                    urls.add(lg["logo"])
+                for m in lg["matches"]:
+                    for side in ("home", "away"):
+                        if m[side].get("logo"):
+                            urls.add(m[side]["logo"])
+
+            def work():
+                for u in urls:
+                    self.picker_q.put(("logo", (u, fetch_logo_image(u))))
+            threading.Thread(target=work, daemon=True).start()
+
+        def poll():
+            if not win.winfo_exists():
+                return
+            try:
+                while True:
+                    kind, payload = self.picker_q.get_nowait()
+                    if kind == "ok":
+                        data["leagues"] = payload
+                        start_logos()
+                        dirty[0] = True
+                    elif kind == "logo":
+                        url, img = payload
+                        if img is not None and url not in photos:
+                            photos[url] = ImageTk.PhotoImage(img)
+                        dirty[0] = True
+                    else:
+                        info.set(f"Could not load matches: {payload}")
+            except queue.Empty:
+                pass
+            if dirty[0]:          # redraw once per batch, not once per logo
+                dirty[0] = False
+                refresh_view()
+            win.after(200, poll)
+
+        search.trace_add("write", lambda *_: refresh_view())
+        show_leagues()
         load()
         poll()
         win.lift()

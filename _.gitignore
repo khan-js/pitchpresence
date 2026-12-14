@@ -1,0 +1,14 @@
+# App data
+config.json
+fotmob_rpc.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# PyInstaller
+build/
+dist/
+*.spec

@@ -133,6 +133,7 @@ CUSTOM_DEFAULTS = {
     "home": "Home", "away": "Away", "competition": "Custom match",
     "home_score": 0, "away_score": 0, "status": "Live", "minute": "1",
     "home_pens": 0, "away_pens": 0, "image_url": "",
+    "home_kicks": "", "away_kicks": "",
 }
 CUSTOM_STATUSES = ["Not started", "Live", "Half time", "Extra time", "Penalties",
                    "Full time", "After extra time", "Won on penalties"]
@@ -270,7 +271,7 @@ def parse_match(event, slug):
         c = sides[key]
         team = c.get("team") or {}
         return {"id": str(team.get("id")), "name": team.get("displayName") or key,
-                "score": c.get("score"),
+                "score": c.get("score"), "pens": c.get("shootoutScore"),
                 "logo": team.get("logo") or ((team.get("logos") or [{}])[0] or {}).get("href")}
 
     detail = f"{name} {kind.get('shortDetail') or ''}".lower()
@@ -297,6 +298,8 @@ def parse_match(event, slug):
             "started": state in ("in", "post"),
             "finished": state == "post",
             "label": label,
+            "shootout": ("SHOOTOUT" in name or label == "FT (pens)" or
+                         any(c.get("shootoutScore") is not None for c in sides.values())),
             "cancelled": any(x in name for x in ("CANCEL", "POSTPONED", "ABANDON")),
             "utcTime": event.get("date"),
             "liveTime": {"short": clock},
@@ -371,6 +374,33 @@ def fetch_match_events(m):
     if events is None:
         raise ValueError("No keyEvents in match summary")
     return events
+
+
+def parse_shootout(raw, home, away):
+    """ESPN's shootout list -> {"home": "1101", "away": "111"} (1 = scored)."""
+    kicks = {}
+    for entry in raw or []:
+        for key, team in (("home", home), ("away", away)):
+            if str(entry.get("id")) == team["id"] or entry.get("team") == team["name"]:
+                shots = sorted(entry.get("shots") or [], key=lambda x: x.get("shotNumber") or 0)
+                kicks[key] = "".join("1" if x.get("didScore") else "0" for x in shots)
+    return kicks
+
+
+def fetch_shootout(m):
+    data = _get_json(f"{ESPN_API}/{m['slug']}/summary", {"event": m["id"]})
+    return parse_shootout(data.get("shootout"), m["home"], m["away"])
+
+
+def kick_line(home, away, kicks):
+    """'Arsenal \u2705\u274c | Chelsea \u2705' (long shootouts keep the latest 8)."""
+    parts = []
+    for name, side in ((home, "home"), (away, "away")):
+        taken = str(kicks.get(side) or "")[-8:]
+        if taken:
+            icons = "".join("\u2705" if k == "1" else "\u274c" for k in taken)
+            parts.append(f"{name[:18]} {icons}")
+    return " | ".join(parts)
 
 
 # --------------------------------------------------------------------------
@@ -571,6 +601,15 @@ def build_view(m, league, cfg, highlight=None):
         details, state = score_line, league_name
         tray_text = score_line
 
+    if m["status"].get("shootout"):
+        kicks = m.get("kicks") or {}
+        hp, ap = (int(m[k]["pens"]) if m[k].get("pens") is not None
+                  else str(kicks.get(k) or "").count("1") for k in ("home", "away"))
+        tag = "FT, pens" if phase == "finished" else "Pens"
+        details = f"\U0001F945 {home} {_score(m)} {away} ({tag} {hp}-{ap})"
+        state = kick_line(home, away, kicks) or league_name
+        tray_text = details
+
     match_url = _match_url(m)
 
     watch = (cfg.get("watch_url") or "").strip()
@@ -613,6 +652,11 @@ def build_custom_view(c, cfg, highlight=None):
         line = f"{score} ({tag})"
     competition = str(c["competition"] or "Custom match")
     details, state = (highlight, line) if highlight else (line, competition)
+    if status in ("Penalties", "Won on penalties"):
+        details = f"\U0001F945 {line}"
+        state = kick_line(c["home"], c["away"],
+                          {"home": c["home_kicks"], "away": c["away_kicks"]}) or competition
+        line = details
     image = str(c["image_url"]).strip()
     return {"details": details[:128], "state": state[:128],
             "large_image": image if image.startswith("http") else None,
@@ -916,6 +960,11 @@ class RpcWorker(threading.Thread):
             return
 
         self._check_events(match)
+        if match["status"].get("shootout"):
+            try:
+                match["kicks"] = fetch_shootout(match)
+            except (requests.RequestException, ValueError) as e:
+                log_once("shootout", f"Shootout fetch failed: {e}")
         highlight = self._active_highlight() if match_phase(match) == "live" else None
         view = build_view(match, league, self.cfg, highlight)
 
@@ -1251,6 +1300,43 @@ class SettingsUI(threading.Thread):
                 var.set("1")
             apply()
 
+        kicks_text = tk.StringVar()
+
+        def show_kicks():
+            kicks_text.set("\n".join(
+                f"{v[side].get()}: " + (" ".join(
+                    "\u2705" if k == "1" else "\u274c" for k in v[f"{side}_kicks"].get())
+                    or "no kicks yet") for side in ("home", "away")))
+
+        def set_kicks(side, taken):
+            v[f"{side}_kicks"].set(taken)
+            v[f"{side}_pens"].set(str(taken.count("1")))
+            if v["status"].get() != "Won on penalties":
+                v["status"].set("Penalties")
+            show_kicks()
+            apply()
+
+        def clear_kicks():
+            for side in ("home", "away"):
+                v[f"{side}_kicks"].set("")
+                v[f"{side}_pens"].set("0")
+            show_kicks()
+            apply()
+
+        shootout = ttk.LabelFrame(frm, text="Penalty shootout", padding=8)
+        shootout.grid(row=8, column=0, columnspan=4, sticky="we", pady=(4, 4))
+        for row, side in enumerate(("home", "away")):
+            taken = v[f"{side}_kicks"]
+            ttk.Button(shootout, text=f"{side.title()} scores \u2705",
+                       command=lambda s_=side, t=taken: set_kicks(s_, t.get() + "1")).grid(row=row, column=0, padx=3, pady=2)
+            ttk.Button(shootout, text=f"{side.title()} misses \u274c",
+                       command=lambda s_=side, t=taken: set_kicks(s_, t.get() + "0")).grid(row=row, column=1, padx=3, pady=2)
+            ttk.Button(shootout, text="Undo",
+                       command=lambda s_=side, t=taken: set_kicks(s_, t.get()[:-1])).grid(row=row, column=2, padx=3, pady=2)
+        ttk.Button(shootout, text="Clear kicks", command=clear_kicks).grid(row=0, column=3, rowspan=2, padx=(10, 0))
+        ttk.Label(shootout, textvariable=kicks_text).grid(row=2, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        show_kicks()
+
         def stop():
             self.cfg.update(custom_on=False)
             self.state.refresh_event.set()
@@ -1261,7 +1347,7 @@ class SettingsUI(threading.Thread):
         ttk.Button(goals, text="+ Home goal", command=lambda: goal("home")).pack(side="left", padx=4)
         ttk.Button(goals, text="+ Away goal", command=lambda: goal("away")).pack(side="left", padx=4)
         btns = ttk.Frame(frm)
-        btns.grid(row=8, column=0, columnspan=4, sticky="e", pady=(6, 0))
+        btns.grid(row=10, column=0, columnspan=4, sticky="e", pady=(6, 0))
         ttk.Button(btns, text="Close", command=win.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(btns, text="Show on Discord", command=apply).pack(side="right", padx=(6, 0))
         ttk.Button(btns, text="Back to real matches", command=stop).pack(side="right")
@@ -1397,6 +1483,9 @@ class SettingsUI(threading.Thread):
                 centre = f"{_score(m)}\n{_live_time(m)}"
             elif phase == "finished":
                 centre = f"{_score(m)}\n{m['status'].get('label') or 'FT'}"
+                if m["home"].get("pens") is not None:
+                    centre = (f"{_score(m)}\nPens {int(m['home']['pens'])}-"
+                              f"{int(m['away'].get('pens') or 0)}")
             else:
                 centre = _kickoff_local(m)
             row = tk.Frame(mt_inner, background="#ffffff", cursor="hand2", padx=8, pady=6)

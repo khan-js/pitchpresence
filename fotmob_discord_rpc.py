@@ -663,10 +663,12 @@ class RpcWorker(threading.Thread):
             payload["activity_type"] = ActivityType.WATCHING
 
         key = json.dumps({k: v for k, v in payload.items() if k != "activity_type"}, sort_keys=True)
-        if key == self.last_payload:
-            return
+        # Send every cycle, even if unchanged: after a Discord restart this is
+        # what notices the dead connection and puts the status back.
         try:
             self.rpc.update(**payload)
+            if key != self.last_payload:
+                log(f"Presence sent: {payload.get('details')}")
             self.last_payload = key
         except Exception as e:
             log(f"RPC update failed: {e}")

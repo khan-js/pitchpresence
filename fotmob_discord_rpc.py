@@ -261,12 +261,19 @@ def parse_match(event, slug):
 
 
 def fetch_league(slug, start, end):
-    data = _get_json(f"{ESPN_API}/{slug}/scoreboard",
-                     {"dates": f"{start:%Y%m%d}-{end:%Y%m%d}", "limit": 200})
-    info = (data.get("leagues") or [{}])[0]
+    # ESPN rejects date ranges (HTTP 400), so ask for one day at a time.
+    info, events = {}, {}
+    day = start
+    while day <= end:
+        data = _get_json(f"{ESPN_API}/{slug}/scoreboard",
+                         {"dates": f"{day:%Y%m%d}", "limit": 200})
+        info = info or (data.get("leagues") or [{}])[0]
+        for event in data.get("events") or []:
+            events[event.get("id")] = event     # drops duplicates
+        day += dt.timedelta(days=1)
     logos = info.get("logos") or [{}]
     matches = []
-    for event in data.get("events") or []:
+    for event in events.values():
         try:
             matches.append(parse_match(event, slug))
         except (KeyError, IndexError, TypeError, ValueError) as e:

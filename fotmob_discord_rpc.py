@@ -55,6 +55,26 @@ except ImportError:  # very old pypresence
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+PIPE_DIR = "\\\\?\\pipe"
+
+
+def _find_discord_pipe(pipe=None):
+    """Find Discord's named pipe by listing, without opening it."""
+    prefix = "discord-ipc-" + ("" if pipe is None else str(pipe))
+    names = sorted(n for n in os.listdir(PIPE_DIR) if n.startswith(prefix))
+    return PIPE_DIR + "\\" + names[0] if names else None
+
+
+if sys.platform == "win32":
+    # pypresence "tests" the pipe by opening it before the real connection,
+    # which can fail with [Errno 22] and stop it from connecting at all.
+    try:
+        import pypresence.baseclient as _baseclient
+        if hasattr(_baseclient, "get_ipc_path"):
+            _baseclient.get_ipc_path = _find_discord_pipe
+    except ImportError:
+        pass
+
 # --------------------------------------------------------------------------
 # Paths / constants
 # --------------------------------------------------------------------------
@@ -596,6 +616,7 @@ class RpcWorker(threading.Thread):
         self.highlight_text = None
         self.highlight_until = 0.0
         self.logos = {}
+        self.connect_error = ""
 
     # -- Discord helpers ---------------------------------------------------
     def _valid_client_id(self, cid):
@@ -605,18 +626,28 @@ class RpcWorker(threading.Thread):
         if self.rpc and self.connected_id == cid:
             return True
         self._disconnect()
-        try:
-            self.rpc = Presence(str(cid))
-            self.rpc.connect()
+        errors = []
+        for pipe in range(10):          # Discord uses discord-ipc-0 to -9
+            rpc = None
+            try:
+                rpc = Presence(str(cid), pipe=pipe)
+                rpc.connect()
+            except Exception as e:
+                name = type(e).__name__
+                if name not in ("DiscordNotFound", "InvalidPipe"):
+                    errors.append(f"pipe {pipe}: {name}: {e}")
+                loop = getattr(rpc, "loop", None)
+                if loop is not None and not loop.is_running():
+                    loop.close()
+                continue
+            self.rpc = rpc
             self.connected_id = cid
             self.last_payload = None
-            log("Connected to Discord")
+            log(f"Connected to Discord (pipe {pipe})")
             return True
-        except Exception as e:
-            log(f"Discord connect failed: {e}")
-            self.rpc = None
-            self.connected_id = None
-            return False
+        self.connect_error = errors[0] if errors else "no Discord pipe found"
+        log_once("connect", "Discord connect failed: " + ("; ".join(errors) or self.connect_error))
+        return False
 
     def _disconnect(self, clear=True):
         if self.rpc:
@@ -785,7 +816,7 @@ class RpcWorker(threading.Thread):
                 self.state.set_status("Set Client ID in Settings")
                 return
             if not self._connect(cid):
-                self.state.set_status("Discord not running - looking for a match...")
+                self.state.set_status(f"Discord: {self.connect_error}")
                 return
             self.state.set_status("Looking for a match...")
             self._update_idle(league_id)
@@ -809,7 +840,7 @@ class RpcWorker(threading.Thread):
             self.state.set_status("Set Client ID in Settings", view["match_url"], view["watch_url"])
             return
         if not self._connect(cid):
-            self.state.set_status("Discord not running - " + view["tray_text"],
+            self.state.set_status(f"Discord: {self.connect_error}",
                                   view["match_url"], view["watch_url"])
             return
         self._update(view)

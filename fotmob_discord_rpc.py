@@ -3,7 +3,16 @@
 fotmob_discord_rpc.py
 =====================
 Shows live soccer scores and league logos from FotMob as a Discord Rich
-Presence ("Watching ...") with a Windows system-tray icon and two buttons.
+Presence ("Watching ...") with a Windows system tray icon and two buttons.
+
+Features
+    * Auto-picks the best match (live > upcoming > finished) or lets you PIN
+      a specific match (tray -> "Pick Match...", or paste a match ID / FotMob
+      match URL in Settings).
+    * Live event alerts: when a goal, yellow card or red card happens in the
+      tracked match, your status switches to that event (e.g. "Red card:
+      Ramos (Real Madrid) 78'") for a configurable time, with the score kept
+      on the second line, then returns to the normal score line.
 
 Install:
     pip install requests pypresence pystray pillow
@@ -11,13 +20,7 @@ Install:
 Build a standalone exe:
     pyinstaller --noconsole --onefile fotmob_discord_rpc.py
 
-Setup:
-    1. Create an application at https://discord.com/developers/applications
-       and copy its Application ID.
-    2. Run the app, right-click the tray icon -> Settings..., paste the
-       Application ID into "Client ID" and save.
-
-Common FotMob league IDs (league_id in config.json; leave blank / null = all):
+Common FotMob league IDs (league_id in config.json; null/blank = all leagues):
     47  Premier League          87  LaLiga
     55  Serie A                 54  Bundesliga
     53  Ligue 1                 130 MLS
@@ -32,6 +35,7 @@ import queue
 import re
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 import webbrowser
@@ -63,10 +67,13 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LOG_PATH = os.path.join(BASE_DIR, "fotmob_rpc.log")
 
 PLACEHOLDER_CLIENT_ID = "YOUR_DISCORD_APPLICATION_ID"
-MIN_REFRESH = 15  # Discord RPC rate limit is roughly one update per 15s
+MIN_REFRESH = 15          # Discord RPC rate limit is roughly one update per 15s
+MIN_HIGHLIGHT = 15
 
 FOTMOB = "https://www.fotmob.com"
 API_URL = FOTMOB + "/api/matches?date={date}&timezone=UTC&ccode3=USA"
+MATCH_API_URL = FOTMOB + "/api/matchDetails?matchId={id}"
+MATCH_PAGE_URL = FOTMOB + "/match/{id}"
 LOGO_URL = "https://images.fotmob.com/image_resources/logo/leaguelogo/{id}.png"
 
 HEADERS = {
@@ -78,14 +85,21 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": FOTMOB + "/",
 }
+HTML_HEADERS = {**HEADERS, "Accept": "text/html,application/xhtml+xml"}
+
+ALL_EVENT_TYPES = ["goal", "yellow", "red", "sub"]
 
 DEFAULT_CONFIG = {
     "client_id": "1581864915734364353",
-    "league_id": 47,          # None = all leagues
+    "league_id": 47,                    # None = all leagues
     "team_filter": "",
+    "match_id": None,                   # None = automatic; or a FotMob match ID
     "watch_url": "",
     "refresh_seconds": 20,
     "rpc_enabled": True,
+    "event_alerts": True,               # switch status on goals/cards
+    "event_types": ["goal", "yellow", "red"],   # add "sub" for substitutions
+    "event_highlight_seconds": 60,      # how long an event stays on your status
 }
 
 
@@ -154,9 +168,46 @@ def parse_league_id(value):
     return int(s)
 
 
+def parse_match_id(value):
+    """Accepts a number, or a FotMob match URL such as
+    https://www.fotmob.com/matches/team-vs-team/abc123#4506324 ."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if s.lower() in ("", "none", "null", "auto", "automatic"):
+        return None
+    if s.isdigit():
+        return int(s)
+    for pattern in (r"#(\d{4,})", r"/match/(\d{4,})", r"matchId=(\d{4,})"):
+        m = re.search(pattern, s)
+        if m:
+            return int(m.group(1))
+    raise ValueError("Could not find a match ID in that text")
+
+
 # --------------------------------------------------------------------------
 # FotMob fetching
 # --------------------------------------------------------------------------
+
+def _dig(obj, *keys):
+    for k in keys:
+        if isinstance(obj, dict):
+            obj = obj.get(k)
+        else:
+            return None
+    return obj
+
+
+def _next_data(html):
+    m = re.search(
+        r'<script id="__NEXT_DATA__" type="application/json"[^>]*>(.*?)</script>',
+        html,
+        re.S,
+    )
+    if not m:
+        raise ValueError("__NEXT_DATA__ not found")
+    return json.loads(m.group(1))
+
 
 def _find_leagues(obj, depth=0):
     """Recursively look for a 'leagues' list (used for __NEXT_DATA__)."""
@@ -188,30 +239,26 @@ def fetch_leagues_api(date_str):
 
 
 def fetch_leagues_html():
-    r = requests.get(FOTMOB + "/", headers={**HEADERS, "Accept": "text/html"}, timeout=15)
+    r = requests.get(FOTMOB + "/", headers=HTML_HEADERS, timeout=15)
     r.raise_for_status()
-    m = re.search(
-        r'<script id="__NEXT_DATA__" type="application/json"[^>]*>(.*?)</script>',
-        r.text,
-        re.S,
-    )
-    if not m:
-        raise ValueError("__NEXT_DATA__ not found")
-    data = json.loads(m.group(1))
-    page_props = (data.get("props") or {}).get("pageProps") or {}
+    data = _next_data(r.text)
+    page_props = _dig(data, "props", "pageProps") or {}
     leagues = _find_leagues(page_props.get("fallback")) or _find_leagues(page_props)
     if not leagues:
         raise ValueError("No leagues in __NEXT_DATA__")
     return leagues
 
 
-def fetch_leagues():
+def fetch_leagues(include_tomorrow=False):
     """Today's matches (UTC). Also yesterday shortly after UTC midnight so
-    matches that straddle midnight are still found."""
+    matches that straddle midnight are still found, and optionally tomorrow
+    (needed to pin a match that hasn't kicked off yet)."""
     now = dt.datetime.now(dt.timezone.utc)
     dates = [now.strftime("%Y%m%d")]
     if now.hour < 5:
         dates.append((now - dt.timedelta(days=1)).strftime("%Y%m%d"))
+    if include_tomorrow:
+        dates.append((now + dt.timedelta(days=1)).strftime("%Y%m%d"))
     leagues = []
     try:
         for d in dates:
@@ -220,6 +267,113 @@ def fetch_leagues():
     except Exception as e:
         log(f"Primary API failed ({e}); trying HTML fallback")
     return fetch_leagues_html()
+
+
+def fetch_match_events(match_id):
+    """Raw FotMob event list for one match. Tries the JSON API first, then
+    the match page's embedded __NEXT_DATA__."""
+    try:
+        r = requests.get(MATCH_API_URL.format(id=match_id), headers=HEADERS, timeout=10)
+        r.raise_for_status()
+        events = _dig(r.json(), "content", "matchFacts", "events", "events")
+        if isinstance(events, list):
+            return events
+    except Exception as e:
+        log(f"matchDetails API failed ({e}); trying match page")
+    r = requests.get(MATCH_PAGE_URL.format(id=match_id), headers=HTML_HEADERS,
+                     timeout=15, allow_redirects=True)
+    r.raise_for_status()
+    data = _next_data(r.text)
+    events = _dig(data, "props", "pageProps", "content", "matchFacts", "events", "events")
+    if not isinstance(events, list):
+        raise ValueError("No events in match page")
+    return events
+
+
+# --------------------------------------------------------------------------
+# Events -> status text
+# --------------------------------------------------------------------------
+
+def _clean_assist(value):
+    s = str(value or "").strip()
+    s = re.sub(r"^\s*assist(ed by)?\s*[:\-]?\s*", "", s, flags=re.I)
+    return s.strip()
+
+
+def normalize_events(raw, home, away):
+    """FotMob event dicts -> small, uniform dicts (goal/yellow/red/sub)."""
+    out = []
+    for ev in raw or []:
+        if not isinstance(ev, dict):
+            continue
+        etype = str(ev.get("type") or "").lower()
+        team = home if ev.get("isHome") else away
+        player = (ev.get("nameStr") or _dig(ev, "player", "name")
+                  or ev.get("fullName") or ev.get("playerName") or "Unknown")
+
+        t = ev.get("timeStr") if ev.get("timeStr") not in (None, "") else ev.get("time")
+        over = ev.get("overloadTime")
+        if t in (None, ""):
+            minute = ""
+        elif over and "+" not in str(t):
+            minute = f"{t}+{over}'"
+        else:
+            minute = f"{str(t).rstrip(chr(39))}'"
+
+        kind, extra = None, {}
+        if etype == "goal":
+            kind = "goal"
+            desc = str(ev.get("goalDescription") or "").lower()
+            extra["own_goal"] = bool(ev.get("ownGoal")) or "own" in desc
+            extra["penalty"] = "pen" in desc
+            extra["assist"] = _clean_assist(ev.get("assistStr") or ev.get("assistPlayerName"))
+        elif etype == "card":
+            card = str(ev.get("card") or ev.get("cardType") or "").lower()
+            if "red" in card:
+                kind = "red"
+                extra["second_yellow"] = "yellow" in card or "second" in card
+            elif "yellow" in card:
+                kind = "yellow"
+        elif etype in ("substitution", "sub"):
+            kind = "sub"
+            swap = ev.get("swap") or []
+            extra["names"] = [str(s.get("name")) for s in swap
+                              if isinstance(s, dict) and s.get("name")]
+        if not kind:
+            continue
+
+        key = "|".join(str(x) for x in (
+            ev.get("eventId") or "", etype, ev.get("time"), over,
+            ev.get("playerId") or player, ev.get("card"), ev.get("newScore"),
+        ))
+        out.append({"key": key, "kind": kind, "team": team, "player": str(player),
+                    "minute": minute, **extra})
+    return out
+
+
+def event_text(e):
+    m = f" {e['minute']}" if e["minute"] else ""
+    kind = e["kind"]
+    if kind == "goal":
+        if e.get("own_goal"):
+            text = f"\u26bd Own goal: {e['player']}{m}"
+        else:
+            pen = " (pen)" if e.get("penalty") else ""
+            text = f"\u26bd GOAL! {e['player']} ({e['team']}){pen}{m}"
+            if e.get("assist"):
+                text += f" - assist {e['assist']}"
+    elif kind == "yellow":
+        text = f"\U0001F7E8 Yellow card: {e['player']} ({e['team']}){m}"
+    elif kind == "red":
+        label = "Red card (2nd yellow)" if e.get("second_yellow") else "Red card"
+        text = f"\U0001F7E5 {label}: {e['player']} ({e['team']}){m}"
+    else:  # sub
+        names = e.get("names") or []
+        if len(names) >= 2:
+            text = f"\U0001F501 {e['team']} sub: {names[0]} \u2194 {names[1]}{m}"
+        else:
+            text = f"\U0001F501 {e['team']} substitution{m}"
+    return text[:128]
 
 
 # --------------------------------------------------------------------------
@@ -238,11 +392,19 @@ def _league_ids(league):
     return ids
 
 
-def select_match(leagues, league_id, team_filter):
-    """Return (match, league) with priority live > upcoming > finished."""
+def select_match(leagues, league_id, team_filter, match_id=None):
+    """Return (match, league, note). A pinned match_id wins; otherwise the
+    priority is live > upcoming > finished."""
+    note = None
+    if match_id is not None:
+        for league in leagues:
+            for m in league.get("matches", []) or []:
+                if str(m.get("id")) == str(match_id):
+                    return m, league, None
+        note = "Pinned match not found (today/tomorrow only) - using auto"
+
     team_filter = (team_filter or "").strip().lower()
     live, upcoming, finished = [], [], []
-
     for league in leagues:
         if league_id is not None and league_id not in _league_ids(league):
             continue
@@ -267,14 +429,14 @@ def select_match(leagues, league_id, team_filter):
 
     if live:
         live.sort(key=lambda e: e[0])
-        return live[0][1], live[0][2]
+        return live[0][1], live[0][2], note
     if upcoming:
         upcoming.sort(key=lambda e: e[0])
-        return upcoming[0][1], upcoming[0][2]
+        return upcoming[0][1], upcoming[0][2], note
     if finished:
         finished.sort(key=lambda e: e[0], reverse=True)  # most recent first
-        return finished[0][1], finished[0][2]
-    return None, None
+        return finished[0][1], finished[0][2], note
+    return None, None, note
 
 
 def _score(m):
@@ -328,25 +490,39 @@ def _match_url(m):
     return FOTMOB + page
 
 
-def build_view(m, league, cfg):
-    """Turn a match into everything the RPC and tray need."""
-    home = (m.get("home") or {}).get("name", "Home")
-    away = (m.get("away") or {}).get("name", "Away")
+def match_phase(m):
     status = m.get("status") or {}
     started = bool(status.get("started"))
     fin = bool(status.get("finished"))
-
     if started and not fin:
-        details = f"{home} {_score(m)} {away} ({_live_time(m)})"
-        phase = "live"
-    elif fin:
-        details = f"{home} {_score(m)} {away} (FT)"
-        phase = "finished"
-    else:
-        details = f"{home} vs {away} ({_kickoff_local(m)})"
-        phase = "upcoming"
+        return "live"
+    if fin:
+        return "finished"
+    return "upcoming"
 
+
+def build_view(m, league, cfg, highlight=None):
+    """Turn a match into everything the RPC and tray need. `highlight` is an
+    event text (goal/card) that temporarily replaces the details line."""
+    home = (m.get("home") or {}).get("name", "Home")
+    away = (m.get("away") or {}).get("name", "Away")
+    phase = match_phase(m)
     league_name = league.get("name") or "Football"
+
+    if phase == "live":
+        score_line = f"{home} {_score(m)} {away} ({_live_time(m)})"
+    elif phase == "finished":
+        score_line = f"{home} {_score(m)} {away} (FT)"
+    else:
+        score_line = f"{home} vs {away} ({_kickoff_local(m)})"
+
+    if highlight and phase == "live":
+        details, state = highlight, score_line
+        tray_text = f"{highlight}  |  {score_line}"
+    else:
+        details, state = score_line, league_name
+        tray_text = score_line
+
     lid = league.get("primaryId") or league.get("id")
     match_url = _match_url(m)
 
@@ -361,13 +537,13 @@ def build_view(m, league, cfg):
 
     return {
         "details": details[:128],
-        "state": league_name[:128],
+        "state": state[:128],
         "large_image": LOGO_URL.format(id=lid) if lid else None,
         "large_text": league_name[:128],
         "match_url": match_url,
         "watch_url": watch,
         "phase": phase,
-        "tray_text": details,
+        "tray_text": tray_text,
     }
 
 
@@ -400,6 +576,12 @@ class RpcWorker(threading.Thread):
         self.rpc = None
         self.connected_id = None
         self.last_payload = None
+        # event tracking
+        self.ev_match_id = None
+        self.ev_seen = set()
+        self.ev_primed = False
+        self.highlight_text = None
+        self.highlight_until = 0.0
 
     # -- Discord helpers ---------------------------------------------------
     def _valid_client_id(self, cid):
@@ -470,6 +652,54 @@ class RpcWorker(threading.Thread):
             log(f"RPC update failed: {e}")
             self._disconnect(clear=False)
 
+    # -- live events -------------------------------------------------------
+    def _reset_events(self, match_id=None):
+        self.ev_match_id = match_id
+        self.ev_seen = set()
+        self.ev_primed = False
+        self.highlight_text = None
+        self.highlight_until = 0.0
+
+    def _check_events(self, m):
+        """Detect new goals/cards in the tracked live match and set a
+        temporary highlight. Existing events at startup are ignored."""
+        mid = m.get("id")
+        if mid != self.ev_match_id:
+            self._reset_events(mid)
+        if not self.cfg.get("event_alerts") or match_phase(m) != "live":
+            return
+        home = (m.get("home") or {}).get("name", "Home")
+        away = (m.get("away") or {}).get("name", "Away")
+        try:
+            events = normalize_events(fetch_match_events(mid), home, away)
+        except Exception as e:
+            log(f"Event fetch failed: {e}")
+            return
+
+        keys = {e["key"] for e in events}
+        if not self.ev_primed:
+            self.ev_seen = keys
+            self.ev_primed = True
+            return
+
+        new = [e for e in events if e["key"] not in self.ev_seen]
+        self.ev_seen |= keys
+        wanted_types = set(self.cfg.get("event_types") or [])
+        wanted = [e for e in new if e["kind"] in wanted_types]
+        if wanted:
+            try:
+                secs = max(MIN_HIGHLIGHT, int(self.cfg.get("event_highlight_seconds")))
+            except (TypeError, ValueError):
+                secs = 60
+            self.highlight_text = event_text(wanted[-1])
+            self.highlight_until = time.time() + secs
+            log(f"Event: {self.highlight_text}")
+
+    def _active_highlight(self):
+        if self.highlight_text and time.time() < self.highlight_until:
+            return self.highlight_text
+        return None
+
     # -- main loop ---------------------------------------------------------
     def run(self):
         while not self.state.stop_event.is_set():
@@ -494,22 +724,34 @@ class RpcWorker(threading.Thread):
             league_id = parse_league_id(self.cfg.get("league_id"))
         except ValueError:
             league_id = None
+        try:
+            match_id = parse_match_id(self.cfg.get("match_id"))
+        except ValueError:
+            match_id = None
 
         try:
-            leagues = fetch_leagues()
+            leagues = fetch_leagues(include_tomorrow=match_id is not None)
         except Exception as e:
             log(f"Fetch failed: {e}")
             self.state.set_status("Can't reach FotMob")
             return
 
-        match, league = select_match(leagues, league_id, self.cfg.get("team_filter"))
+        match, league, note = select_match(
+            leagues, league_id, self.cfg.get("team_filter"), match_id)
         if not match:
             self.state.set_status("No matches found")
             self._clear()
             return
 
-        view = build_view(match, league, self.cfg)
-        label = view["tray_text"] if enabled else f"Paused - {view['tray_text']}"
+        self._check_events(match)
+        highlight = self._active_highlight() if match_phase(match) == "live" else None
+        view = build_view(match, league, self.cfg, highlight)
+
+        label = view["tray_text"]
+        if note:
+            label = f"{label}  ({note})"
+        if not enabled:
+            label = f"Paused - {label}"
         self.state.set_status(label, view["match_url"], view["watch_url"])
 
         if not enabled:
@@ -555,7 +797,7 @@ def make_icon(size=64):
 
 
 # --------------------------------------------------------------------------
-# Settings window (runs in one dedicated Tk thread)
+# Settings + match picker windows (one dedicated Tk thread)
 # --------------------------------------------------------------------------
 
 class SettingsUI(threading.Thread):
@@ -564,11 +806,17 @@ class SettingsUI(threading.Thread):
         self.state = state
         self.cfg = state.cfg
         self.requests = queue.Queue()
+        self.picker_q = queue.Queue()
         self.root = None
         self.window = None
+        self.picker = None
+        self.match_var = None
 
     def open(self):
         self.requests.put("open")
+
+    def open_picker(self):
+        self.requests.put("picker")
 
     def shutdown(self):
         self.requests.put("quit")
@@ -588,10 +836,21 @@ class SettingsUI(threading.Thread):
                     return
                 if req == "open":
                     self._show()
+                elif req == "picker":
+                    self._show_picker()
         except queue.Empty:
             pass
         self.root.after(150, self._poll)
 
+    def _sync_match_var(self):
+        try:
+            if self.match_var is not None:
+                mid = self.cfg.get("match_id")
+                self.match_var.set("" if mid is None else str(mid))
+        except Exception:
+            pass
+
+    # -- settings ----------------------------------------------------------
     def _show(self):
         if self.window is not None and self.window.winfo_exists():
             self.window.deiconify()
@@ -609,29 +868,54 @@ class SettingsUI(threading.Thread):
         frm = ttk.Frame(win, padding=12)
         frm.grid(sticky="nsew")
 
-        status_var = tk.StringVar(value=self.state.status_text)
-        ttk.Label(frm, textvariable=status_var, foreground="#555",
-                  wraplength=360).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Label(frm, text=self.state.status_text, foreground="#555",
+                  wraplength=420).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+        def val(key, default=""):
+            v = cfg.get(key, DEFAULT_CONFIG.get(key, default))
+            return "" if v is None else v
 
         fields = [
-            ("Client ID", "client_id", cfg.get("client_id", "")),
-            ("League ID (blank = all)", "league_id",
-             "" if cfg.get("league_id") is None else cfg.get("league_id")),
-            ("Team filter", "team_filter", cfg.get("team_filter", "")),
-            ("Custom watch URL", "watch_url", cfg.get("watch_url", "")),
-            ("Refresh (seconds, min 15)", "refresh_seconds", cfg.get("refresh_seconds", 20)),
+            ("Client ID", "client_id"),
+            ("League ID (blank = all)", "league_id"),
+            ("Team filter", "team_filter"),
+            ("Match ID or FotMob URL (blank = auto)", "match_id"),
+            ("Custom watch URL", "watch_url"),
+            ("Refresh (seconds, min 15)", "refresh_seconds"),
+            ("Event status duration (seconds)", "event_highlight_seconds"),
         ]
         vars_ = {}
-        for i, (label, key, val) in enumerate(fields, start=1):
-            ttk.Label(frm, text=label).grid(row=i, column=0, sticky="w", pady=3, padx=(0, 10))
-            v = tk.StringVar(value=str(val))
-            ttk.Entry(frm, textvariable=v, width=38).grid(row=i, column=1, pady=3)
+        r = 1
+        for label, key in fields:
+            ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w", pady=3, padx=(0, 10))
+            v = tk.StringVar(value=str(val(key)))
+            ttk.Entry(frm, textvariable=v, width=36).grid(row=r, column=1, pady=3)
             vars_[key] = v
+            if key == "match_id":
+                self.match_var = v
+                ttk.Button(frm, text="Pick...", width=7,
+                           command=self.open_picker).grid(row=r, column=2, padx=(6, 0))
+            r += 1
+
+        # event alert checkboxes
+        ttk.Label(frm, text="Event alerts").grid(row=r, column=0, sticky="w", pady=(8, 3))
+        box = ttk.Frame(frm)
+        box.grid(row=r, column=1, columnspan=2, sticky="w", pady=(8, 3))
+        alerts_var = tk.BooleanVar(value=bool(cfg.get("event_alerts")))
+        ttk.Checkbutton(box, text="On", variable=alerts_var).pack(side="left", padx=(0, 10))
+        chosen = set(cfg.get("event_types") or [])
+        type_vars = {}
+        for key, label in (("goal", "Goals"), ("yellow", "Yellow"), ("red", "Red"), ("sub", "Subs")):
+            tv = tk.BooleanVar(value=key in chosen)
+            ttk.Checkbutton(box, text=label, variable=tv).pack(side="left", padx=(0, 6))
+            type_vars[key] = tv
+        r += 1
 
         hint = ("League IDs: 47 Premier League, 87 LaLiga, 55 Serie A, 54 Bundesliga,\n"
                 "53 Ligue 1, 130 MLS, 230 Liga MX, 42 Champions League")
         ttk.Label(frm, text=hint, foreground="#777").grid(
-            row=len(fields) + 1, column=0, columnspan=2, sticky="w", pady=(6, 8))
+            row=r, column=0, columnspan=3, sticky="w", pady=(8, 8))
+        r += 1
 
         def save():
             try:
@@ -640,26 +924,189 @@ class SettingsUI(threading.Thread):
                 messagebox.showerror("Invalid value", "League ID must be a number or blank.", parent=win)
                 return
             try:
+                match = parse_match_id(vars_["match_id"].get())
+            except ValueError as e:
+                messagebox.showerror("Invalid value", str(e), parent=win)
+                return
+            try:
                 refresh = max(MIN_REFRESH, int(vars_["refresh_seconds"].get().strip()))
+                dur = max(MIN_HIGHLIGHT, int(vars_["event_highlight_seconds"].get().strip()))
             except ValueError:
-                messagebox.showerror("Invalid value", "Refresh must be a whole number of seconds.", parent=win)
+                messagebox.showerror("Invalid value", "Seconds fields must be whole numbers.", parent=win)
                 return
             self.cfg.update(
                 client_id=vars_["client_id"].get().strip() or PLACEHOLDER_CLIENT_ID,
                 league_id=league,
                 team_filter=vars_["team_filter"].get().strip(),
+                match_id=match,
                 watch_url=vars_["watch_url"].get().strip(),
                 refresh_seconds=refresh,
+                event_highlight_seconds=dur,
+                event_alerts=bool(alerts_var.get()),
+                event_types=[k for k in ALL_EVENT_TYPES if type_vars[k].get()],
             )
             self.state.refresh_event.set()
             win.destroy()
 
+        def on_close():
+            self.match_var = None
+            win.destroy()
+
         btns = ttk.Frame(frm)
-        btns.grid(row=len(fields) + 2, column=0, columnspan=2, sticky="e")
-        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right", padx=(6, 0))
+        btns.grid(row=r, column=0, columnspan=3, sticky="e")
+        ttk.Button(btns, text="Cancel", command=on_close).pack(side="right", padx=(6, 0))
         ttk.Button(btns, text="Save", command=save).pack(side="right")
 
-        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.protocol("WM_DELETE_WINDOW", on_close)
+        win.bind("<Destroy>", lambda e: setattr(self, "match_var", None) if e.widget is win else None)
+        win.lift()
+        win.focus_force()
+
+    # -- match picker ------------------------------------------------------
+    def _show_picker(self):
+        if self.picker is not None and self.picker.winfo_exists():
+            self.picker.deiconify()
+            self.picker.lift()
+            self.picker.focus_force()
+            return
+
+        while not self.picker_q.empty():       # drop stale results
+            try:
+                self.picker_q.get_nowait()
+            except queue.Empty:
+                break
+
+        win = tk.Toplevel(self.root)
+        self.picker = win
+        win.title("Pick a match")
+        win.geometry("760x470")
+        win.attributes("-topmost", True)
+
+        data = {"leagues": []}
+        search = tk.StringVar()
+        limit = tk.BooleanVar(value=False)
+        info = tk.StringVar(value="Loading matches...")
+
+        top = ttk.Frame(win, padding=(10, 10, 10, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="Search:").pack(side="left")
+        ttk.Entry(top, textvariable=search, width=26).pack(side="left", padx=6)
+        ttk.Checkbutton(top, text="Only my league/team filter", variable=limit,
+                        command=lambda: refill()).pack(side="left", padx=6)
+        ttk.Button(top, text="Reload", command=lambda: load()).pack(side="right")
+        ttk.Label(win, textvariable=info, foreground="#555").pack(anchor="w", padx=10)
+
+        mid_frame = ttk.Frame(win, padding=(10, 4))
+        mid_frame.pack(fill="both", expand=True)
+        cols = ("time", "match", "league", "status")
+        tree = ttk.Treeview(mid_frame, columns=cols, show="headings", selectmode="browse")
+        for col, text, width in (("time", "Kick-off", 90), ("match", "Match", 260),
+                                 ("league", "Competition", 200), ("status", "Status", 140)):
+            tree.heading(col, text=text)
+            tree.column(col, width=width, anchor="w")
+        sb = ttk.Scrollbar(mid_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        def refill(*_):
+            tree.delete(*tree.get_children())
+            needle = search.get().strip().lower()
+            lid, tf = None, ""
+            if limit.get():
+                try:
+                    lid = parse_league_id(self.cfg.get("league_id"))
+                except ValueError:
+                    lid = None
+                tf = (self.cfg.get("team_filter") or "").strip().lower()
+            rows, seen = [], set()
+            order = {"live": 0, "upcoming": 1, "finished": 2}
+            for league in data["leagues"]:
+                if lid is not None and lid not in _league_ids(league):
+                    continue
+                lname = league.get("name") or "Football"
+                for m in league.get("matches", []) or []:
+                    status = m.get("status") or {}
+                    mid = m.get("id")
+                    if status.get("cancelled") or mid is None or mid in seen:
+                        continue
+                    home = (m.get("home") or {}).get("name", "")
+                    away = (m.get("away") or {}).get("name", "")
+                    if tf and tf not in home.lower() and tf not in away.lower():
+                        continue
+                    if needle and needle not in f"{home} {away} {lname}".lower():
+                        continue
+                    phase = match_phase(m)
+                    if phase == "live":
+                        st = f"LIVE {_score(m)} {_live_time(m)}"
+                    elif phase == "finished":
+                        st = f"FT {_score(m)}"
+                    else:
+                        st = "Upcoming"
+                    seen.add(mid)
+                    rows.append((order[phase], str(status.get("utcTime") or ""), mid,
+                                 _kickoff_local(m), f"{home} vs {away}", lname, st))
+            rows.sort(key=lambda x: (x[0], x[1]))
+            current = self.cfg.get("match_id")
+            for _, _, mid, tlabel, name, lname, st in rows:
+                tree.insert("", "end", iid=str(mid), values=(tlabel, name, lname, st))
+                if current is not None and str(current) == str(mid):
+                    tree.selection_set(str(mid))
+                    tree.see(str(mid))
+            cur = "automatic" if current is None else f"match {current}"
+            info.set(f"{len(rows)} matches (today + tomorrow). Currently tracking: {cur}")
+
+        def load():
+            info.set("Loading matches...")
+
+            def work():
+                try:
+                    self.picker_q.put(("ok", fetch_leagues(include_tomorrow=True)))
+                except Exception as e:
+                    self.picker_q.put(("err", str(e)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def poll():
+            if not win.winfo_exists():
+                return
+            try:
+                while True:
+                    kind, payload = self.picker_q.get_nowait()
+                    if kind == "ok":
+                        data["leagues"] = payload
+                        refill()
+                    else:
+                        info.set(f"Could not load matches: {payload}")
+            except queue.Empty:
+                pass
+            win.after(200, poll)
+
+        def use_selected(*_):
+            sel = tree.selection()
+            if not sel:
+                return
+            self.cfg.update(match_id=int(sel[0]))
+            self.state.refresh_event.set()
+            self._sync_match_var()
+            win.destroy()
+
+        def use_auto():
+            self.cfg.update(match_id=None)
+            self.state.refresh_event.set()
+            self._sync_match_var()
+            win.destroy()
+
+        search.trace_add("write", refill)
+        tree.bind("<Double-1>", use_selected)
+
+        btns = ttk.Frame(win, padding=(10, 4, 10, 10))
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Track selected match", command=use_selected).pack(side="right")
+        ttk.Button(btns, text="Use automatic match", command=use_auto).pack(side="left")
+
+        load()
+        poll()
         win.lift()
         win.focus_force()
 
@@ -687,8 +1134,21 @@ def main():
     def on_watch(icon, item):
         open_url(state.watch_url)
 
+    def on_pick(icon, item):
+        ui.open_picker()
+
+    def on_auto(icon, item):
+        cfg.update(match_id=None)
+        state.refresh_event.set()
+        icon.update_menu()
+
     def on_toggle(icon, item):
         cfg.update(rpc_enabled=not cfg.get("rpc_enabled"))
+        state.refresh_event.set()
+        icon.update_menu()
+
+    def on_toggle_events(icon, item):
+        cfg.update(event_alerts=not cfg.get("event_alerts"))
         state.refresh_event.set()
         icon.update_menu()
 
@@ -709,6 +1169,12 @@ def main():
                  enabled=lambda item: bool(state.match_url)),
         MenuItem("Find Where to Watch", on_watch,
                  enabled=lambda item: bool(state.watch_url)),
+        Menu.SEPARATOR,
+        MenuItem("Pick Match...", on_pick),
+        MenuItem("Use Automatic Match", on_auto,
+                 enabled=lambda item: cfg.get("match_id") is not None),
+        MenuItem("Event Alerts (goals/cards)", on_toggle_events,
+                 checked=lambda item: bool(cfg.get("event_alerts"))),
         Menu.SEPARATOR,
         MenuItem("Toggle Rich Presence", on_toggle,
                  checked=lambda item: bool(cfg.get("rpc_enabled"))),
@@ -737,7 +1203,7 @@ def main():
     worker.start()
     threading.Thread(target=ticker, daemon=True, name="tray-ticker").start()
 
-    # First run with the placeholder client ID: open Settings automatically.
+    # First run with a missing client ID: open Settings automatically.
     if str(cfg.get("client_id")) == PLACEHOLDER_CLIENT_ID:
         ui.open()
 

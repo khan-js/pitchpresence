@@ -71,8 +71,9 @@ MIN_REFRESH = 15          # Discord RPC rate limit is roughly one update per 15s
 MIN_HIGHLIGHT = 15
 
 FOTMOB = "https://www.fotmob.com"
-API_URL = FOTMOB + "/api/matches?date={date}&timezone=UTC&ccode3=USA"
-MATCH_API_URL = FOTMOB + "/api/matchDetails?matchId={id}"
+# FotMob moved its JSON endpoints from /api/ to /api/data/; try the new path
+# first and keep the old one as a fallback.
+API_BASES = [FOTMOB + "/api/data", FOTMOB + "/api"]
 MATCH_PAGE_URL = FOTMOB + "/match/{id}"
 LOGO_URL = "https://images.fotmob.com/image_resources/logo/leaguelogo/{id}.png"
 
@@ -114,6 +115,17 @@ def log(msg):
             f.write(f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
     except Exception:
         pass
+
+
+_last_logged = {}
+
+
+def log_once(key, msg):
+    """Log a message only when it differs from the last one for this key,
+    so a persistent error doesn't fill the log every refresh."""
+    if _last_logged.get(key) != msg:
+        _last_logged[key] = msg
+        log(msg)
 
 
 # --------------------------------------------------------------------------
@@ -234,13 +246,45 @@ def _find_leagues(obj, depth=0):
     return None
 
 
+_preferred_base = [None]
+
+
+def _api_get_json(path, params):
+    """GET <base>/<path>, trying each API base until one returns JSON."""
+    bases = list(API_BASES)
+    if _preferred_base[0] in bases:
+        bases.remove(_preferred_base[0])
+        bases.insert(0, _preferred_base[0])
+    problems = []
+    for base in bases:
+        try:
+            r = requests.get(f"{base}/{path}", params=params, headers=HEADERS, timeout=10)
+        except requests.RequestException as e:
+            problems.append(f"{base}: {type(e).__name__}")
+            continue
+        if r.status_code != 200:
+            problems.append(f"{base}: HTTP {r.status_code}")
+            continue
+        try:
+            data = r.json()
+        except ValueError:
+            ctype = (r.headers.get("Content-Type") or "unknown").split(";")[0]
+            problems.append(f"{base}: not JSON ({ctype})")
+            continue
+        _preferred_base[0] = base
+        return data
+    raise RuntimeError("; ".join(problems))
+
+
 def fetch_leagues_api(date_str):
-    r = requests.get(API_URL.format(date=date_str), headers=HEADERS, timeout=10)
-    r.raise_for_status()
-    leagues = r.json().get("leagues")
-    if not isinstance(leagues, list):
-        raise ValueError("No 'leagues' list in API response")
-    return leagues
+    data = _api_get_json("matches", {"date": date_str, "timezone": "UTC", "ccode3": "USA"})
+    leagues = data.get("leagues") if isinstance(data, dict) else None
+    if isinstance(leagues, list):
+        return leagues
+    found = _find_leagues(data)
+    if found:
+        return found
+    raise ValueError("No 'leagues' list in API response")
 
 
 def fetch_leagues_html():
@@ -269,22 +313,23 @@ def fetch_leagues(include_tomorrow=False):
         for d in dates:
             leagues.extend(fetch_leagues_api(d))
         return leagues
-    except Exception as e:
-        log(f"Primary API failed ({e}); trying HTML fallback")
-    return fetch_leagues_html()
+    except Exception as api_err:
+        try:
+            return fetch_leagues_html()
+        except Exception as html_err:
+            raise RuntimeError(f"API failed [{api_err}]; HTML fallback failed [{html_err}]")
 
 
 def fetch_match_events(match_id):
     """Raw FotMob event list for one match. Tries the JSON API first, then
     the match page's embedded __NEXT_DATA__."""
     try:
-        r = requests.get(MATCH_API_URL.format(id=match_id), headers=HEADERS, timeout=10)
-        r.raise_for_status()
-        events = _dig(r.json(), "content", "matchFacts", "events", "events")
+        data = _api_get_json("matchDetails", {"matchId": match_id})
+        events = _dig(data, "content", "matchFacts", "events", "events")
         if isinstance(events, list):
             return events
     except Exception as e:
-        log(f"matchDetails API failed ({e}); trying match page")
+        log_once("matchdetails", f"matchDetails API failed ({e}); trying match page")
     r = requests.get(MATCH_PAGE_URL.format(id=match_id), headers=HTML_HEADERS,
                      timeout=15, allow_redirects=True)
     r.raise_for_status()
@@ -698,7 +743,7 @@ class RpcWorker(threading.Thread):
         try:
             events = normalize_events(fetch_match_events(mid), home, away)
         except Exception as e:
-            log(f"Event fetch failed: {e}")
+            log_once("events", f"Event fetch failed: {e}")
             return
 
         keys = {e["key"] for e in events}
@@ -757,8 +802,8 @@ class RpcWorker(threading.Thread):
         try:
             leagues = fetch_leagues(include_tomorrow=match_id is not None)
         except Exception as e:
-            log(f"Fetch failed: {e}")
-            self.state.set_status("Can't reach FotMob")
+            log_once("fetch", f"Fetch failed: {e}")
+            self.state.set_status("Can't reach FotMob - see fotmob_rpc.log")
             return
 
         match, league, note = select_match(

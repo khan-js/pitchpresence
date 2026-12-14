@@ -89,6 +89,11 @@ HTML_HEADERS = {**HEADERS, "Accept": "text/html,application/xhtml+xml"}
 
 ALL_EVENT_TYPES = ["goal", "yellow", "red", "sub"]
 
+LEAGUE_NAMES = {
+    47: "Premier League", 87: "LaLiga", 55: "Serie A", 54: "Bundesliga",
+    53: "Ligue 1", 130: "MLS", 230: "Liga MX", 42: "UEFA Champions League",
+}
+
 DEFAULT_CONFIG = {
     "client_id": "1581864915734364353",
     "league_id": 47,                    # None = all leagues
@@ -639,6 +644,26 @@ class RpcWorker(threading.Thread):
         }
         if view["large_image"]:
             payload["large_image"] = view["large_image"]
+        self._send(payload)
+
+    def _update_idle(self, league_id):
+        """Shown when there is no match to display."""
+        team = (self.cfg.get("team_filter") or "").strip()
+        if team:
+            state = f"Following {team}"
+        else:
+            state = LEAGUE_NAMES.get(league_id, "FotMob")
+        payload = {
+            "details": "Looking for a match...",
+            "state": state[:128],
+            "large_text": state[:128],
+            "buttons": [{"label": "Open FotMob", "url": FOTMOB}],
+        }
+        if league_id:
+            payload["large_image"] = LOGO_URL.format(id=league_id)
+        self._send(payload)
+
+    def _send(self, payload):
         if ActivityType is not None:
             payload["activity_type"] = ActivityType.WATCHING
 
@@ -739,8 +764,19 @@ class RpcWorker(threading.Thread):
         match, league, note = select_match(
             leagues, league_id, self.cfg.get("team_filter"), match_id)
         if not match:
-            self.state.set_status("No matches found")
-            self._clear()
+            self._reset_events()
+            if not enabled:
+                self.state.set_status("Paused - looking for a match...")
+                self._disconnect(clear=True)
+                return
+            if not self._valid_client_id(cid):
+                self.state.set_status("Set Client ID in Settings")
+                return
+            if not self._connect(cid):
+                self.state.set_status("Discord not running - looking for a match...")
+                return
+            self.state.set_status("Looking for a match...")
+            self._update_idle(league_id)
             return
 
         self._check_events(match)

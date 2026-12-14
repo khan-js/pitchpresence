@@ -125,7 +125,17 @@ DEFAULT_CONFIG = {
     "event_alerts": True,               # switch status on goals/cards
     "event_types": ["goal", "yellow", "red"],   # add "sub" for substitutions
     "event_highlight_seconds": 60,      # how long an event stays on your status
+    "custom_on": False,                 # show your own made-up match instead
+    "custom_match": {},
 }
+
+CUSTOM_DEFAULTS = {
+    "home": "Home", "away": "Away", "competition": "Custom match",
+    "home_score": 0, "away_score": 0, "status": "Live", "minute": "1",
+    "home_pens": 0, "away_pens": 0, "image_url": "",
+}
+CUSTOM_STATUSES = ["Not started", "Live", "Half time", "Extra time", "Penalties",
+                   "Full time", "After extra time", "Won on penalties"]
 
 
 def log(msg):
@@ -580,6 +590,37 @@ def build_view(m, league, cfg, highlight=None):
     }
 
 
+def custom_minute(c):
+    """The minute to show; counts up if 'run clock' is on."""
+    text = str(c.get("minute") or "").strip().rstrip("'")
+    if c.get("run_clock") and text.isdigit() and c.get("status") in ("Live", "Extra time"):
+        text = str(int(text) + int((time.time() - c.get("since", time.time())) // 60))
+    return f"{text}'" if text else ""
+
+
+def build_custom_view(c, cfg, highlight=None):
+    c = {**CUSTOM_DEFAULTS, **c}
+    status, minute = c["status"], custom_minute(c)
+    score = f"{c['home']} {c['home_score']}-{c['away_score']} {c['away']}"
+    pens = f"{c['home_pens']}-{c['away_pens']}"
+    if status == "Not started":
+        line = f"{c['home']} vs {c['away']}"
+    else:
+        tag = {"Live": minute or "LIVE", "Half time": "HT",
+               "Extra time": f"ET {minute}".strip(), "Penalties": f"Pens {pens}",
+               "Full time": "FT", "After extra time": "AET",
+               "Won on penalties": f"FT, pens {pens}"}.get(status, status)
+        line = f"{score} ({tag})"
+    competition = str(c["competition"] or "Custom match")
+    details, state = (highlight, line) if highlight else (line, competition)
+    image = str(c["image_url"]).strip()
+    return {"details": details[:128], "state": state[:128],
+            "large_image": image if image.startswith("http") else None,
+            "large_text": competition[:128], "match_url": None,
+            "watch_url": (cfg.get("watch_url") or "").strip() or None,
+            "tray_text": line}
+
+
 # --------------------------------------------------------------------------
 # Shared state + background RPC worker
 # --------------------------------------------------------------------------
@@ -617,6 +658,7 @@ class RpcWorker(threading.Thread):
         self.highlight_until = 0.0
         self.logos = {}
         self.connect_error = ""
+        self.custom_prev = None
 
     # -- Discord helpers ---------------------------------------------------
     def _valid_client_id(self, cid):
@@ -677,11 +719,12 @@ class RpcWorker(threading.Thread):
             "details": view["details"],
             "state": view["state"],
             "large_text": view["large_text"],
-            "buttons": [
-                {"label": "View on ESPN", "url": view["match_url"][:512]},
-                {"label": "Where to Watch", "url": view["watch_url"][:512]},
-            ],
         }
+        buttons = [{"label": label, "url": url[:512]} for label, url in
+                   (("View on ESPN", view["match_url"]),
+                    ("Where to Watch", view["watch_url"])) if url]
+        if buttons:
+            payload["buttons"] = buttons
         if view["large_image"]:
             payload["large_image"] = view["large_image"]
         self._send(payload)
@@ -765,6 +808,51 @@ class RpcWorker(threading.Thread):
             return self.highlight_text
         return None
 
+    # -- your own match ----------------------------------------------------
+    def _league_logo(self, name):
+        """Logo URL if the typed league is one we know, else None."""
+        wanted = str(name).strip().lower()
+        slug = next((k for k, v in LEAGUE_NAMES.items() if v.lower() == wanted), None)
+        if slug and slug not in self.logos:
+            try:
+                data = _get_json(f"{ESPN_API}/{slug}/scoreboard", {})
+                info = (data.get("leagues") or [{}])[0]
+                self.logos[slug] = (info.get("logos") or [{}])[0].get("href")
+            except (requests.RequestException, ValueError) as e:
+                log_once("logo", f"League logo fetch failed: {e}")
+        return self.logos.get(slug)
+
+    def _custom_cycle(self, enabled, cid):
+        c = {**CUSTOM_DEFAULTS, **(self.cfg.get("custom_match") or {})}
+        now = (c["home"], c["away"], c["home_score"], c["away_score"])
+        old, self.custom_prev = self.custom_prev, now
+        if old and (old[:2] != now[:2] or now[2] < old[2] or now[3] < old[3]):   # new teams or a corrected score
+            self.highlight_text = None
+        elif old and c["status"] in ("Live", "Extra time") and self.cfg.get("event_alerts"):
+            for i, team in ((2, c["home"]), (3, c["away"])):
+                if now[i] > old[i]:
+                    self.highlight_text = f"\u26bd GOAL! {team} {custom_minute(c)}"[:128]
+                    try:
+                        secs = int(self.cfg.get("event_highlight_seconds"))
+                    except (TypeError, ValueError):
+                        secs = 60
+                    self.highlight_until = time.time() + max(MIN_HIGHLIGHT, secs)
+        live = c["status"] in ("Live", "Extra time")
+        view = build_custom_view(c, self.cfg, self._active_highlight() if live else None)
+        if not view["large_image"]:
+            view["large_image"] = self._league_logo(c["competition"])
+        label = "Custom: " + view["tray_text"]
+        self.state.set_status(label if enabled else "Paused - " + label,
+                              None, view["watch_url"])
+        if not enabled:
+            self._disconnect(clear=True)
+        elif not self._valid_client_id(cid):
+            self.state.set_status("Set Client ID in Settings")
+        elif not self._connect(cid):
+            self.state.set_status(f"Discord: {self.connect_error}")
+        else:
+            self._update(view)
+
     # -- main loop ---------------------------------------------------------
     def run(self):
         while not self.state.stop_event.is_set():
@@ -784,6 +872,11 @@ class RpcWorker(threading.Thread):
     def _cycle(self):
         enabled = bool(self.cfg.get("rpc_enabled"))
         cid = str(self.cfg.get("client_id") or "").strip()
+
+        if self.cfg.get("custom_on"):
+            self._custom_cycle(enabled, cid)
+            return
+        self.custom_prev = None
 
         try:
             league_id = parse_league_id(self.cfg.get("league_id"))
@@ -931,6 +1024,7 @@ class SettingsUI(threading.Thread):
         self.root = None
         self.window = None
         self.picker = None
+        self.custom = None
         self.match_var = None
 
     def open(self):
@@ -938,6 +1032,9 @@ class SettingsUI(threading.Thread):
 
     def open_picker(self):
         self.requests.put("picker")
+
+    def open_custom(self):
+        self.requests.put("custom")
 
     def shutdown(self):
         self.requests.put("quit")
@@ -959,6 +1056,8 @@ class SettingsUI(threading.Thread):
                     self._show()
                 elif req == "picker":
                     self._show_picker()
+                elif req == "custom":
+                    self._show_custom()
         except queue.Empty:
             pass
         self.root.after(150, self._poll)
@@ -1080,6 +1179,92 @@ class SettingsUI(threading.Thread):
 
         win.protocol("WM_DELETE_WINDOW", on_close)
         win.bind("<Destroy>", lambda e: setattr(self, "match_var", None) if e.widget is win else None)
+        win.lift()
+        win.focus_force()
+
+    # -- make your own match -----------------------------------------------
+    def _show_custom(self):
+        if self.custom is not None and self.custom.winfo_exists():
+            self.custom.deiconify()
+            self.custom.lift()
+            self.custom.focus_force()
+            return
+
+        win = tk.Toplevel(self.root)
+        self.custom = win
+        win.title("Make a match")
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        frm = ttk.Frame(win, padding=12)
+        frm.grid()
+
+        saved = {**CUSTOM_DEFAULTS, **(self.cfg.get("custom_match") or {})}
+        v = {k: tk.StringVar(value=str(saved[k])) for k in CUSTOM_DEFAULTS}
+        clock = tk.BooleanVar(value=bool(saved.get("run_clock")))
+
+        for col, text in enumerate(("", "Team name", "Score", "Penalties")):
+            ttk.Label(frm, text=text).grid(row=0, column=col, sticky="w", padx=4)
+        for row, side in ((1, "home"), (2, "away")):
+            ttk.Label(frm, text=side.title()).grid(row=row, column=0, sticky="w", pady=3)
+            ttk.Entry(frm, textvariable=v[side], width=24).grid(row=row, column=1, padx=4)
+            for col, key in ((2, f"{side}_score"), (3, f"{side}_pens")):
+                ttk.Spinbox(frm, from_=0, to=99, width=5,
+                            textvariable=v[key]).grid(row=row, column=col, padx=4)
+
+        ttk.Label(frm, text="Status").grid(row=3, column=0, sticky="w", pady=3)
+        ttk.Combobox(frm, textvariable=v["status"], values=CUSTOM_STATUSES,
+                     state="readonly", width=22).grid(row=3, column=1, sticky="w", padx=4)
+        ttk.Label(frm, text="Minute").grid(row=4, column=0, sticky="w", pady=3)
+        ttk.Entry(frm, textvariable=v["minute"], width=10).grid(row=4, column=1, sticky="w", padx=4)
+        ttk.Checkbutton(frm, text="Run clock", variable=clock).grid(
+            row=4, column=2, columnspan=2, sticky="w")
+        ttk.Label(frm, text="League").grid(row=5, column=0, sticky="w", pady=3)
+        ttk.Combobox(frm, textvariable=v["competition"], values=list(LEAGUE_NAMES.values()),
+                     width=42).grid(row=5, column=1, columnspan=3, sticky="w", padx=4)
+        ttk.Label(frm, text="Image URL").grid(row=6, column=0, sticky="w", pady=3)
+        ttk.Entry(frm, textvariable=v["image_url"], width=44).grid(
+            row=6, column=1, columnspan=3, sticky="w", padx=4)
+
+        def apply():
+            c = {k: var.get().strip() for k, var in v.items()}
+            try:
+                for k in ("home_score", "away_score", "home_pens", "away_pens"):
+                    c[k] = max(0, int(c[k] or 0))
+            except ValueError:
+                messagebox.showerror("Invalid value", "Scores must be whole numbers.", parent=win)
+                return
+            c["home"] = c["home"] or "Home"
+            c["away"] = c["away"] or "Away"
+            c["run_clock"] = bool(clock.get())
+            old = self.cfg.get("custom_match") or {}
+            # keep the clock running if the minute and status weren't edited
+            same = old.get("run_clock") and all(old.get(k) == c[k] for k in ("minute", "status"))
+            c["since"] = old.get("since", time.time()) if same else time.time()
+            self.cfg.update(custom_match=c, custom_on=True)
+            self.state.refresh_event.set()
+
+        def goal(side):
+            var = v[f"{side}_score"]
+            try:
+                var.set(str(int(var.get() or 0) + 1))
+            except ValueError:
+                var.set("1")
+            apply()
+
+        def stop():
+            self.cfg.update(custom_on=False)
+            self.state.refresh_event.set()
+            win.destroy()
+
+        goals = ttk.Frame(frm)
+        goals.grid(row=7, column=0, columnspan=4, pady=(10, 4))
+        ttk.Button(goals, text="+ Home goal", command=lambda: goal("home")).pack(side="left", padx=4)
+        ttk.Button(goals, text="+ Away goal", command=lambda: goal("away")).pack(side="left", padx=4)
+        btns = ttk.Frame(frm)
+        btns.grid(row=8, column=0, columnspan=4, sticky="e", pady=(6, 0))
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Show on Discord", command=apply).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text="Back to real matches", command=stop).pack(side="right")
         win.lift()
         win.focus_force()
 
@@ -1283,13 +1468,13 @@ class SettingsUI(threading.Thread):
                 data["sel"] = mid
             if data["sel"] is None:
                 return
-            self.cfg.update(match_id=int(data["sel"]))
+            self.cfg.update(match_id=int(data["sel"]), custom_on=False)
             self.state.refresh_event.set()
             self._sync_match_var()
             win.destroy()
 
         def use_auto():
-            self.cfg.update(match_id=None)
+            self.cfg.update(match_id=None, custom_on=False)
             self.state.refresh_event.set()
             self._sync_match_var()
             win.destroy()
@@ -1379,8 +1564,11 @@ def main():
     def on_pick(icon, item):
         ui.open_picker()
 
+    def on_custom(icon, item):
+        ui.open_custom()
+
     def on_auto(icon, item):
-        cfg.update(match_id=None)
+        cfg.update(match_id=None, custom_on=False)
         state.refresh_event.set()
         icon.update_menu()
 
@@ -1413,8 +1601,9 @@ def main():
                  enabled=lambda item: bool(state.watch_url)),
         Menu.SEPARATOR,
         MenuItem("Pick Match...", on_pick),
+        MenuItem("Make a Match...", on_custom),
         MenuItem("Use Automatic Match", on_auto,
-                 enabled=lambda item: cfg.get("match_id") is not None),
+                 enabled=lambda item: cfg.get("match_id") is not None or bool(cfg.get("custom_on"))),
         MenuItem("Event Alerts (goals/cards)", on_toggle_events,
                  checked=lambda item: bool(cfg.get("event_alerts"))),
         Menu.SEPARATOR,
